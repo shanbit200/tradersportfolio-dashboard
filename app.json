@@ -1,0 +1,55 @@
+{
+  "name": "tradefolio",
+  "description": "Intraday trading workspace: Dhan data, backtesting and paper trading on Heroku Eco + Neon Postgres",
+  "buildpacks": [
+    {
+      "url": "heroku/python"
+    }
+  ],
+  "formation": {
+    "web": {
+      "quantity": 1,
+      "size": "eco"
+    }
+  },
+  "addons": [
+    "scheduler:standard"
+  ],
+  "env": {
+    "DATABASE_URL": {
+      "description": "Neon POOLED connection string (host contains -pooler), e.g. postgresql://user:pass@ep-xxx-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require",
+      "required": true
+    },
+    "DHAN_CLIENT_ID": {
+      "description": "Dhan client id",
+      "required": false
+    },
+    "DHAN_ACCESS_TOKEN": {
+      "description": "Dhan access token (expires ~24h)",
+      "required": false
+    },
+    "CANDLE_STORE": {
+      "description": "Where candle Parquet files live: s3://bucket/candles for Cloudflare R2 (dyno disk is ephemeral)",
+      "value": "s3://tradersportfolio/candles"
+    },
+    "R2_ACCOUNT_ID": {
+      "description": "Cloudflare account ID (R2 overview page). Sets the R2 endpoint.",
+      "required": false
+    },
+    "S3_ENDPOINT_URL": {
+      "description": "Only if not using R2_ACCOUNT_ID, e.g. https://<account_id>.eu.r2.cloudflarestorage.com for EU buckets",
+      "required": false
+    },
+    "AWS_ACCESS_KEY_ID": {
+      "description": "R2 API token Access Key ID (Object Read & Write, scoped to the bucket)",
+      "required": false
+    },
+    "AWS_SECRET_ACCESS_KEY": {
+      "description": "R2 API token Secret Access Key",
+      "required": false
+    },
+    "UNIVERSE": {
+      "value": "ICICIBANK,RELIANCE,INFY,SBIN,TATASTEEL,HCLTECH,MARUTI"
+    }
+  }
+}

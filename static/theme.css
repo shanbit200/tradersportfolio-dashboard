@@ -1,0 +1,126 @@
+/* Theme layer for the Tradefolio mockup.
+   The mockup hard-codes many dark colors; this file routes them through variables so
+   the theme (dark / light), accent color and density can be switched at runtime.
+   Attributes are set on <html> by theme.js: data-theme, data-accent, data-density. */
+
+/* ---------- Dark (default; values match the original mockup) ---------- */
+:root {
+  --primary: #397de9;
+  --chrome: #101723;
+  --input: #0f1724;
+  --th: #151f2d;
+  --row-line: #243044;
+  --hover: #19273a;
+  --track: #28374b;
+  --placeholder: #8190a5;
+  --pill-bg: #24334a; --pill-fg: #b6c6df;
+  --pill-green: #153a33; --pill-red: #3d2534; --pill-gold: #3b3324;
+  --nav-active-bg: color-mix(in srgb, var(--primary) 30%, #101723); --nav-active-fg: color-mix(in srgb, var(--accent) 45%, #ffffff);
+  --notice-bg: #182435; --notice-line: #3b465b; --notice-fg: #b8c8de;
+  --surface-soft: #182334;
+  --callout: #111b29;
+  --avatar: #30415c;
+  --tab-on-bg: color-mix(in srgb, var(--primary) 35%, #131c29); --tab-on-line: color-mix(in srgb, var(--primary) 70%, #131c29); --tab-on-fg: color-mix(in srgb, var(--accent) 40%, #ffffff);
+  --chart-grid: #29374a;
+  --chart-text: #8c9bb1;
+  --shadow: 0 10px 40px #0006;
+  color-scheme: dark;
+}
+
+/* ---------- Light ---------- */
+:root[data-theme="light"] {
+  --bg: #f4f6fa;
+  --panel: #ffffff;
+  --panel2: #f0f3f8;
+  --line: #dde3ec;
+  --text: #142033;
+  --muted: #5d6b80;
+  --green: #0f9d6e;
+  --red: #d6455d;
+  --gold: #b7791f;
+  --chrome: #ffffff;
+  --input: #ffffff;
+  --th: #f6f8fb;
+  --row-line: #e6ebf2;
+  --hover: #f1f5fb;
+  --track: #e3e8ef;
+  --placeholder: #8a96a8;
+  --pill-bg: #e8edf5; --pill-fg: #3a4a63;
+  --pill-green: #dcf5ec; --pill-red: #fde5e9; --pill-gold: #fbf0d9;
+  --nav-active-bg: color-mix(in srgb, var(--primary) 12%, #ffffff); --nav-active-fg: var(--primary);
+  --notice-bg: #eef4ff; --notice-line: #c9d8f2; --notice-fg: #304563;
+  --surface-soft: #f7f9fc;
+  --callout: #f7f9fc;
+  --avatar: #dfe6f0;
+  --tab-on-bg: color-mix(in srgb, var(--primary) 12%, #ffffff); --tab-on-line: color-mix(in srgb, var(--primary) 45%, #ffffff); --tab-on-fg: var(--primary);
+  --chart-grid: #e1e6ee;
+  --chart-text: #6b778a;
+  --shadow: 0 10px 30px #1420331f;
+  color-scheme: light;
+}
+
+/* ---------- Accent colors ---------- */
+:root[data-accent="blue"]   { --accent: #60a5fa; --primary: #397de9; }
+:root[data-accent="teal"]   { --accent: #2dd4bf; --primary: #0f9f8f; }
+:root[data-accent="violet"] { --accent: #a78bfa; --primary: #7c5ce6; }
+:root[data-accent="amber"]  { --accent: #fbbf24; --primary: #b7791f; }
+/* On light backgrounds the bright accent is too pale for text: use the deeper shade. */
+:root[data-theme="light"][data-accent] { --accent: var(--primary); }
+
+/* ---------- Route hard-coded mockup colors through the variables ---------- */
+aside, .top, .ticker { background: var(--chrome); }
+.primary { background: var(--primary); border-color: var(--primary); }
+.logo { background: var(--primary); }
+.nav.active { background: var(--nav-active-bg); color: var(--nav-active-fg); box-shadow: inset 3px 0 var(--accent); }
+.pill { background: var(--pill-bg); color: var(--pill-fg); }
+.pill.green { background: var(--pill-green); }
+.pill.red { background: var(--pill-red); }
+.pill.gold { background: var(--pill-gold); }
+.avatar { background: var(--avatar); }
+th { background: var(--th); }
+td, th { border-bottom-color: var(--row-line); }
+tbody tr:hover { background: var(--hover); }
+.bar { background: var(--track); }
+.bar span { background: var(--accent); }
+input, select, textarea { background: var(--input) !important; color: var(--text) !important; }
+textarea { border-color: var(--line) !important; }
+input::placeholder, textarea::placeholder { color: var(--placeholder); }
+.rule { background: var(--surface-soft); }
+.rule input, .switch { accent-color: var(--primary); }
+.notice { background: var(--notice-bg); border-color: var(--notice-line); color: var(--notice-fg); }
+.callout { background: var(--callout); }
+.toast { box-shadow: var(--shadow); }
+.tabs .on { background: var(--tab-on-bg); border-color: var(--tab-on-line); color: var(--tab-on-fg); }
+button:focus-visible, input:focus-visible, select:focus-visible { outline-color: var(--accent); }
+
+/* Chart SVGs use presentation attributes, which CSS can override. */
+.chart svg line[stroke="#29374a"], .chart svg line[stroke="#263346"] { stroke: var(--chart-grid); }
+.chart svg text[fill="#8c9bb1"] { fill: var(--chart-text); }
+.chart svg [fill="#3bd4a0"] { fill: var(--green); }
+.chart svg [stroke="#3bd4a0"] { stroke: var(--green); }
+.chart svg [fill="#fa788b"] { fill: var(--red); }
+.chart svg [stroke="#fa788b"] { stroke: var(--red); }
+.chart svg [stroke="#f6c56b"] { stroke: var(--gold); }
+.chart svg [stroke="#60a5fa"] { stroke: var(--accent); }
+
+/* ---------- Density ---------- */
+:root[data-density="compact"] .content { padding-top: 16px; }
+:root[data-density="compact"] .grid { gap: 10px; margin-bottom: 10px; }
+:root[data-density="compact"] .metric { padding: 11px 13px; }
+:root[data-density="compact"] .value { font-size: 22px; margin: 3px 0 1px; }
+:root[data-density="compact"] .pad { padding: 12px; }
+:root[data-density="compact"] .cardhead { padding: 11px 13px; }
+:root[data-density="compact"] td, :root[data-density="compact"] th { padding: 7px 12px; }
+:root[data-density="compact"] .head { margin-bottom: 14px; }
+:root[data-density="compact"] h1 { font-size: 24px; }
+
+/* ---------- Appearance settings card ---------- */
+.theme-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+.theme-row p { margin: 2px 0 0; }
+.swatches { display: flex; gap: 8px; }
+.swatch { width: 28px; height: 28px; border-radius: 50%; padding: 0; border: 2px solid transparent; }
+.swatch[aria-pressed="true"] { border-color: var(--text); box-shadow: 0 0 0 2px var(--panel) inset; }
+.theme-preview { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.theme-preview div { height: 34px; border-radius: 7px; border: 1px solid var(--line); }
+.theme-toggle { width: 34px; height: 34px; padding: 0; border-radius: 50%; font-size: 15px; line-height: 1; }
+@media print { .theme-toggle { display: none; } }
