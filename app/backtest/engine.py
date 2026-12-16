@@ -6,8 +6,15 @@ Assumptions (deliberately conservative and simple):
 - Any open trade is closed at the close of the first bar at/after ``exit_time`` (MIS square-off).
 - Position size = min(risk-based qty, capital/entry) using fixed starting capital, no leverage.
 - A flat round-trip cost (brokerage + taxes estimate) plus percentage slippage per side.
+- With `max_positions`, signals are taken in time order while a slot is free and skipped
+  otherwise. Without it, testing hundreds of shares would assume unlimited money. Signals on
+  the same candle are taken in the order the shares were given (most traded first).
+
+Candles can be passed as an iterator, so only one share needs to be in memory at a time.
 """
 
+import heapq
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import time
 
@@ -26,10 +33,11 @@ class BacktestConfig:
     cost_per_trade: float = 40.0
     slippage_pct: float = 0.02
     exit_time: time = time(15, 15)
+    max_positions: int | None = None  # open at the same time, across all shares
     params: dict = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
 class Trade:
     symbol: str
     side: str
@@ -44,28 +52,54 @@ class Trade:
     pnl: float
 
 
-def run_backtest(candles: dict[str, pl.DataFrame], cfg: BacktestConfig) -> dict:
+MAX_STORED_TRADES = 1000
+MAX_CURVE_POINTS = 500
+
+
+def run_backtest(candles: dict[str, pl.DataFrame] | Iterable[tuple[str, pl.DataFrame]],
+                 cfg: BacktestConfig) -> dict:
     if cfg.strategy not in STRATEGIES:
         raise ValueError(f"Unknown strategy '{cfg.strategy}'. Options: {', '.join(STRATEGIES)}")
     strategy = STRATEGIES[cfg.strategy][1]
     slip = cfg.slippage_pct / 100
     trades: list[Trade] = []
 
-    for symbol, raw in candles.items():
+    for symbol, raw in candles.items() if isinstance(candles, dict) else candles:
         if raw is None or raw.height == 0:
             continue
         df = prepare(raw)
         for (_,), day in df.group_by(["date"], maintain_order=True):
+            signals = strategy(day, cfg.params)
+            if not signals:
+                continue
             rows = day.to_dicts()
-            for sig in strategy(day, cfg.params):
+            for sig in signals:
                 if sig.bar + 1 >= len(rows):
                     continue
                 t = _simulate(symbol, rows, sig, cfg, slip)
                 if t:
                     trades.append(t)
 
+    found = len(trades)
+    if cfg.max_positions:
+        trades = _take_while_slots_free(trades, cfg.max_positions)
     trades.sort(key=lambda t: t.exit_ts)
-    return _summarise(trades, cfg.capital)
+    result = _summarise(trades, cfg.capital)
+    result["metrics"]["skipped_signals"] = found - len(trades)
+    return result
+
+
+def _take_while_slots_free(trades: list[Trade], slots: int) -> list[Trade]:
+    taken, open_exits = [], []
+    for t in sorted(trades, key=lambda t: t.entry_ts):  # stable: keeps the share order
+        # An exit during the entry candle happens after that candle's open, so it frees
+        # the slot only for later candles.
+        while open_exits and open_exits[0] < t.entry_ts:
+            heapq.heappop(open_exits)
+        if len(open_exits) < slots:
+            heapq.heappush(open_exits, t.exit_ts)
+            taken.append(t)
+    return taken
 
 
 def _simulate(symbol, rows, sig, cfg: BacktestConfig, slip: float) -> Trade | None:
@@ -123,4 +157,10 @@ def _summarise(trades: list[Trade], capital: float) -> dict:
         "avg_win": round(sum(wins) / len(wins), 2) if wins else 0.0,
         "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0.0,
     }
-    return {"metrics": metrics, "equity": curve, "trades": [asdict(t) for t in trades]}
+    step = max(1, -(-len(curve) // MAX_CURVE_POINTS))
+    small = curve[::step]
+    if small[-1] is not curve[-1]:
+        small.append(curve[-1])
+    # The result is saved in Postgres, so keep only the latest trades of a very large run.
+    return {"metrics": metrics, "equity": small,
+            "trades": [asdict(t) for t in trades[-MAX_STORED_TRADES:]]}

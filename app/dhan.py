@@ -1,15 +1,17 @@
-"""Minimal DhanHQ v2 client for historical candles (data APIs only, no order placement).
+"""Minimal DhanHQ v2 client for prices and candles (data APIs only, no order placement).
 
-Check the current DhanHQ v2 docs for endpoint/field changes and rate limits:
-https://dhanhq.co/docs/v2/
-- Intraday history: POST /charts/intraday, max ~90 days per request.
-- Security IDs come from the scrip master CSV.
+Docs: https://docs.dhanhq.co/api/v2/
+- Data APIs: 5 requests/s, 100,000/day. Intraday history: max 90 days per request.
+  Not in the docs, but seen on 16 Dec 2026: 429s after about 10,000 requests in an hour.
+- Market quotes: 1 request/s, 1,000 instruments per request. Dhan warns that repeatedly
+  exceeding this can get a user blocked, so every request goes through a limiter.
+- Security IDs come from the scrip master CSV (see app/instruments.py).
 """
 
 import asyncio
 import base64
-import io
 import json
+import time
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -19,7 +21,51 @@ import polars as pl
 from app.config import Settings, get_settings
 
 MAX_DAYS_PER_REQUEST = 90
-REQUEST_GAP_SECONDS = 0.3  # stay well under the data API rate limit
+QUOTES_PER_REQUEST = 1000
+MAX_ATTEMPTS = 3
+
+
+class RateLimiter:
+    """Spaces requests at least `interval` seconds apart across all tasks in this process.
+
+    When Dhan says "too many requests", every task pauses: 5 s, then 10, 20, 40, 60. After
+    `max_pauses` in a row without a success, requests fail with DhanThrottled."""
+
+    def __init__(self, interval: float, max_pauses: int):
+        self.interval = interval
+        self.max_pauses = max_pauses
+        self._next = 0.0
+        self._pause_began = 0.0
+        self._paused_until = 0.0
+        self._pauses = 0
+
+    async def wait(self) -> None:
+        while True:
+            now = time.monotonic()
+            slot = max(now, self._next, self._paused_until)
+            self._next = slot + self.interval  # reserved before sleeping, so no lock is needed
+            if slot > now:
+                await asyncio.sleep(slot - now)
+            if time.monotonic() >= self._paused_until:
+                return  # otherwise a pause began while we slept: queue again
+
+    def succeeded(self) -> None:
+        self._pauses = 0
+
+    def throttled(self, sent_at: float) -> None:
+        """Pause everyone, or raise if pausing hasn't helped."""
+        if sent_at <= self._pause_began:
+            return  # sent before the current pause, so it says nothing new
+        if self._pauses >= self.max_pauses:
+            self._pauses = 0
+            raise DhanThrottled("Dhan is refusing requests because its usage limit was reached. "
+                                "Progress is saved; try again in about an hour.")
+        self._pause_began = time.monotonic()
+        self._paused_until = self._pause_began + PAUSES[min(self._pauses, len(PAUSES) - 1)]
+        self._pauses += 1
+
+
+PAUSES = (5, 10, 20, 40, 60)
 
 
 TOKEN_HELP = ("Generate a new access token at web.dhan.co -> My Profile -> Access DhanHQ APIs, "
@@ -33,6 +79,15 @@ class DhanError(RuntimeError):
 
 class DhanAuthError(DhanError):
     """The access token is missing, expired or rejected. Retrying won't help."""
+
+
+class DhanThrottled(DhanError):
+    """Dhan's usage limit is exhausted. Stop: more requests risk getting the account blocked."""
+
+
+# About 4/s of the 5/s allowed. Quotes serve web requests, so they give up sooner.
+DATA_LIMIT = RateLimiter(0.25, max_pauses=5)
+QUOTE_LIMIT = RateLimiter(1.2, max_pauses=1)
 
 
 def token_expiry(token: str) -> datetime | None:
@@ -74,92 +129,94 @@ class DhanClient:
             },
         )
 
-    async def quotes(self, instruments: dict[str, list[str]]) -> dict[str, dict[str, dict]]:
-        """Live market quotes: {"NSE_EQ": ["3045"], "IDX_I": ["13"]} -> {segment: {id: quote}}.
+    async def _post(self, path: str, body: dict, limit: RateLimiter) -> dict:
+        """POST within the rate limit. Retries throttling, 5xx and network errors."""
+        attempt = 1
+        while True:
+            await limit.wait()
+            sent_at = time.monotonic()
+            try:
+                resp = await self.http.post(path, json=body)
+            except httpx.HTTPError as e:
+                error = f"Dhan request failed: {type(e).__name__}"
+            else:
+                code = _error_code(resp)
+                if resp.status_code == 401 or "DH-906" in code:
+                    raise DhanAuthError(f"Dhan rejected the access token ({code}). {TOKEN_HELP}")
+                if resp.status_code < 400:
+                    limit.succeeded()
+                    try:
+                        return resp.json()
+                    except ValueError as e:
+                        raise DhanError(f"Dhan returned a non-JSON reply for {path}") from e
+                if resp.status_code == 429:
+                    limit.throttled(sent_at)  # raises once pausing stops helping
+                    continue
+                error = f"Dhan {resp.status_code} ({code})"
+                if resp.status_code < 500:
+                    raise DhanError(error)
+            if attempt >= MAX_ATTEMPTS:
+                raise DhanError(error)
+            await asyncio.sleep(attempt)
+            attempt += 1
 
-        Dhan allows about one quote request per second, so callers should cache."""
-        body = {seg: [int(i) for i in ids] for seg, ids in instruments.items() if ids}
-        resp = await self.http.post("/marketfeed/quote", json=body)
-        self._raise_for(resp)
-        return resp.json().get("data") or {}
+    async def quotes(self, instruments: dict[str, list[str]]) -> dict[str, dict[str, dict]]:
+        """Live quotes: {"NSE_EQ": ["3045"], "IDX_I": ["13"]} -> {segment: {id: quote}}.
+
+        Split into requests of 1,000 instruments, about one per second."""
+        flat = [(seg, int(i)) for seg, ids in instruments.items() for i in ids]
+        out: dict[str, dict[str, dict]] = {}
+        for k in range(0, len(flat), QUOTES_PER_REQUEST):
+            body: dict[str, list[int]] = {}
+            for seg, i in flat[k: k + QUOTES_PER_REQUEST]:
+                body.setdefault(seg, []).append(i)
+            data = (await self._post("/marketfeed/quote", body, QUOTE_LIMIT)).get("data") or {}
+            for seg, quotes in data.items():
+                out.setdefault(seg, {}).update(quotes)
+        return out
 
     async def daily(self, security_id: str, segment: str, instrument: str, start: date,
                     end: date) -> pl.DataFrame:
         """Daily candles [start, end) with a naive IST `ts` (date at 00:00)."""
-        resp = await self.http.post("/charts/historical", json={
+        return _candles(await self._post("/charts/historical", {
             "securityId": str(security_id), "exchangeSegment": segment,
             "instrument": instrument, "expiryCode": 0, "oi": False,
-            "fromDate": start.isoformat(), "toDate": end.isoformat()})
-        self._raise_for(resp)
-        try:
-            return parse_candles(resp.json())
-        except (ValueError, KeyError, TypeError, pl.exceptions.PolarsError) as e:
-            raise DhanError(f"Unexpected daily candle response from Dhan: {e}") from e
-
-    @staticmethod
-    def _raise_for(resp: httpx.Response) -> None:
-        if resp.status_code == 401 or "DH-906" in _error_code(resp):
-            raise DhanAuthError(f"Dhan rejected the access token ({_error_code(resp)}). {TOKEN_HELP}")
-        if resp.status_code >= 400:
-            raise DhanError(f"Dhan {resp.status_code} ({_error_code(resp)})")
+            "fromDate": start.isoformat(), "toDate": end.isoformat()}, DATA_LIMIT))
 
     async def aclose(self) -> None:
         await self.http.aclose()
 
-    async def security_ids(self, symbols: list[str]) -> dict[str, str]:
-        """Map NSE equity trading symbols to Dhan security IDs."""
-        ids = {s: sid for s, sid in self.s.security_id_overrides.items() if s in symbols}
-        missing = [s for s in symbols if s not in ids]
-        if not missing:
-            return ids
-        async with httpx.AsyncClient(timeout=60) as plain:
-            resp = await plain.get(self.s.dhan_scrip_master_url)
-            resp.raise_for_status()
-        cols = ["SEM_EXM_EXCH_ID", "SEM_INSTRUMENT_NAME", "SEM_TRADING_SYMBOL",
-                "SEM_SMST_SECURITY_ID", "SEM_SERIES"]
-        master = pl.read_csv(io.BytesIO(resp.content), columns=cols, infer_schema_length=0)
-        rows = master.filter(
-            (pl.col("SEM_EXM_EXCH_ID") == "NSE")
-            & (pl.col("SEM_INSTRUMENT_NAME") == "EQUITY")
-            & (pl.col("SEM_SERIES") == "EQ")
-            & pl.col("SEM_TRADING_SYMBOL").is_in(missing)
-        )
-        ids.update(dict(zip(rows["SEM_TRADING_SYMBOL"], rows["SEM_SMST_SECURITY_ID"])))
-        return ids
-
-    async def intraday(self, security_id: str, interval: int, start: date, end: date
-                       ) -> pl.DataFrame:
+    async def intraday(self, security_id: str, interval: int, start: date, end: date,
+                       segment: str = "NSE_EQ") -> pl.DataFrame:
         """Fetch intraday candles [start, end], chunked into <=90-day requests."""
         frames: list[pl.DataFrame] = []
         chunk_start = start
         while chunk_start <= end:
             chunk_end = min(chunk_start + timedelta(days=MAX_DAYS_PER_REQUEST - 1), end)
-            frames.append(await self._intraday_chunk(security_id, interval, chunk_start, chunk_end))
+            frames.append(await self._intraday_chunk(security_id, interval, chunk_start,
+                                                     chunk_end, segment))
             chunk_start = chunk_end + timedelta(days=1)
-            await asyncio.sleep(REQUEST_GAP_SECONDS)
         frames = [f for f in frames if f.height]
         return pl.concat(frames) if frames else _empty()
 
-    async def _intraday_chunk(self, security_id: str, interval: int, start: date, end: date
-                              ) -> pl.DataFrame:
-        body = {
+    async def _intraday_chunk(self, security_id: str, interval: int, start: date, end: date,
+                              segment: str) -> pl.DataFrame:
+        return _candles(await self._post("/charts/intraday", {
             "securityId": str(security_id),
-            "exchangeSegment": "NSE_EQ",
+            "exchangeSegment": segment,
             "instrument": "EQUITY",
             "interval": str(interval),
             "oi": False,
             "fromDate": f"{start:%Y-%m-%d} 09:15:00",
             "toDate": f"{end:%Y-%m-%d} 15:30:00",
-        }
-        resp = await self.http.post("/charts/intraday", json=body)
-        if resp.status_code == 401 or "DH-906" in _error_code(resp):
-            raise DhanAuthError(f"Dhan rejected the access token ({_error_code(resp)}). {TOKEN_HELP}")
-        if resp.status_code >= 400:
-            raise DhanError(f"Dhan {resp.status_code} ({_error_code(resp)}): {resp.text[:300]}")
-        try:
-            return parse_candles(resp.json())
-        except (ValueError, KeyError, TypeError, pl.exceptions.PolarsError) as e:
-            raise DhanError(f"Unexpected candle response from Dhan: {type(e).__name__}: {e}") from e
+        }, DATA_LIMIT))
+
+
+def _candles(body: dict) -> pl.DataFrame:
+    try:
+        return parse_candles(body)
+    except (AttributeError, ValueError, KeyError, TypeError, pl.exceptions.PolarsError) as e:
+        raise DhanError(f"Unexpected candle response from Dhan: {type(e).__name__}: {e}") from e
 
 
 def parse_candles(data: dict) -> pl.DataFrame:

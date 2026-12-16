@@ -9,7 +9,11 @@ Heroku restarts dynos daily and Eco dynos sleep after 30 min without traffic, so
 """
 
 import asyncio
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
+from itertools import islice
 
 import polars as pl
 from sqlalchemy import update
@@ -20,11 +24,15 @@ from app.db import SessionLocal
 from app.models import Backtest, utcnow
 from app.storage import CandleStore
 
+PREFETCH = 4
+
 _tasks: set[asyncio.Task] = set()
+progress: dict[int, int] = {}  # job id -> shares finished, while running
+_one_at_a_time = asyncio.Semaphore(1)  # memory: two large runs wouldn't fit on an Eco dyno
 
 
 def submit(job_id: int) -> None:
-    task = asyncio.create_task(_run(job_id))
+    task = asyncio.create_task(_run_in_turn(job_id))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
 
@@ -39,23 +47,44 @@ async def fail_stale_jobs() -> None:
         await s.commit()
 
 
-def _load_and_run(strategy: str, interval: int, symbols: list[str], params: dict) -> dict:
+def _stream_candles(store: CandleStore, symbols: list[str], interval: int, start: date | None,
+                    end: date | None, on_done: Callable[[int], None],
+                    ) -> Iterator[tuple[str, pl.DataFrame]]:
+    """Yield shares one at a time, downloading a few ahead so memory use stays flat."""
+    with ThreadPoolExecutor(PREFETCH) as pool:
+        waiting: deque = deque()
+        todo = iter(symbols)
+        for sym in islice(todo, PREFETCH):
+            waiting.append((sym, pool.submit(store.read, sym, interval)))
+        n = 0
+        while waiting:
+            sym, future = waiting.popleft()
+            df = future.result()
+            if (nxt := next(todo, None)) is not None:
+                waiting.append((nxt, pool.submit(store.read, nxt, interval)))
+            if df is not None:
+                if start:
+                    df = df.filter(pl.col("ts") >= datetime.combine(start, datetime.min.time()))
+                if end:
+                    df = df.filter(pl.col("ts") <= datetime.combine(end, datetime.max.time()))
+                yield sym, df
+            n += 1
+            on_done(n)
+
+
+def _load_and_run(strategy: str, interval: int, symbols: list[str], params: dict,
+                  on_done: Callable[[int], None] = lambda n: None) -> dict:
     s = get_settings()
-    store = CandleStore()
-    start = _parse_date(params.get("from_date"))
-    end = _parse_date(params.get("to_date"))
-    candles: dict[str, pl.DataFrame] = {}
-    for sym in symbols:
-        df = store.read(sym, interval)
-        if df is None:
-            continue
-        if start:
-            df = df.filter(pl.col("ts") >= datetime.combine(start, datetime.min.time()))
-        if end:
-            df = df.filter(pl.col("ts") < datetime.combine(end, datetime.max.time()))
-        candles[sym] = df
-    if not candles:
-        raise RuntimeError("No candle data found. Run scripts.sync_candles (or seed_sample_candles).")
+    used = 0
+
+    def candles() -> Iterator[tuple[str, pl.DataFrame]]:
+        nonlocal used
+        for sym, df in _stream_candles(CandleStore(), symbols, interval,
+                                       _parse_date(params.get("from_date")),
+                                       _parse_date(params.get("to_date")), on_done):
+            used += df.height > 0
+            yield sym, df
+
     cfg = BacktestConfig(
         strategy=strategy,
         capital=float(params.get("capital", s.starting_capital)),
@@ -63,13 +92,24 @@ def _load_and_run(strategy: str, interval: int, symbols: list[str], params: dict
         reward_risk=float(params.get("reward_risk", 2.0)),
         cost_per_trade=float(params.get("cost_per_trade", 40.0)),
         slippage_pct=float(params.get("slippage_pct", 0.02)),
+        max_positions=int(params.get("max_positions", s.max_open_orders)),
         params=params,
     )
-    return run_backtest(candles, cfg)
+    result = run_backtest(candles(), cfg)
+    if not used:
+        raise RuntimeError("No candle data found for these shares and dates. "
+                           "Run scripts.sync_candles first.")
+    result["metrics"]["stocks_tested"] = used
+    return result
 
 
 def _parse_date(v) -> date | None:
     return date.fromisoformat(v) if v else None
+
+
+async def _run_in_turn(job_id: int) -> None:
+    async with _one_at_a_time:
+        await _run(job_id)
 
 
 async def _run(job_id: int) -> None:
@@ -81,7 +121,8 @@ async def _run(job_id: int) -> None:
         await s.commit()
         try:
             result = await asyncio.to_thread(
-                _load_and_run, job.strategy, job.interval, job.symbols, job.params or {}
+                _load_and_run, job.strategy, job.interval, job.symbols, job.params or {},
+                lambda n: progress.__setitem__(job_id, n),
             )
             job.metrics, job.equity, job.trades = (
                 result["metrics"], result["equity"], result["trades"]
@@ -91,3 +132,4 @@ async def _run(job_id: int) -> None:
             job.status, job.error = "failed", f"{type(e).__name__}: {e}"
         job.finished_at = utcnow()
         await s.commit()
+        progress.pop(job_id, None)

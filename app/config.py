@@ -12,8 +12,7 @@ class Settings(BaseSettings):
     dhan_client_id: str = ""
     dhan_access_token: str = ""
     dhan_base_url: str = "https://api.dhan.co/v2"
-    dhan_scrip_master_url: str = "https://images.dhan.co/api-data/api-scrip-master.csv"
-    dhan_security_ids: str = ""  # "SYMBOL:ID,SYMBOL:ID" manual overrides
+    dhan_scrip_master_url: str = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
 
     # Candle storage: a local folder, or s3://bucket/prefix for Cloudflare R2 (or any S3 API).
     candle_store: str = "./data/candles"
@@ -23,8 +22,11 @@ class Settings(BaseSettings):
     aws_access_key_id: str = ""  # R2 API token: Access Key ID
     aws_secret_access_key: str = ""  # R2 API token: Secret Access Key
 
+    # Watchlist shown on the overview. The scanner covers every NSE/BSE share (app/instruments.py).
     universe: str = "ICICIBANK,RELIANCE,INFY,SBIN,TATASTEEL,HCLTECH,MARUTI"
     sync_lookback_days: int = 365
+    candle_top_n: int = 500  # most-traded shares that get 5-minute candles every night
+    max_pinned: int = 100  # extra shares users may add to the nightly candle sync
 
     starting_capital: float = 100_000
     risk_per_trade_pct: float = 0.5
@@ -51,15 +53,6 @@ class Settings(BaseSettings):
     @property
     def symbols(self) -> list[str]:
         return [s.strip().upper() for s in self.universe.split(",") if s.strip()]
-
-    @property
-    def security_id_overrides(self) -> dict[str, str]:
-        out: dict[str, str] = {}
-        for pair in self.dhan_security_ids.split(","):
-            if ":" in pair:
-                sym, sid = pair.split(":", 1)
-                out[sym.strip().upper()] = sid.strip()
-        return out
 
 
 @lru_cache

@@ -8,6 +8,8 @@ AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Check it with: python -m scripts.ch
 Schema: ts (naive IST datetime), open, high, low, close, volume.
 """
 
+import io
+
 import fsspec
 import polars as pl
 
@@ -65,8 +67,8 @@ class CandleStore:
 
     def read(self, symbol: str, interval: int = 5) -> pl.DataFrame | None:
         try:
-            with self.fs.open(self.path(symbol, interval), "rb") as f:
-                return pl.read_parquet(f)
+            # One request for the whole (small) file; a file handle would make several.
+            return pl.read_parquet(io.BytesIO(self.fs.cat_file(self.path(symbol, interval))))
         except FileNotFoundError:
             return None
 
@@ -76,8 +78,12 @@ class CandleStore:
         old = self.read(symbol, interval)
         df = new if old is None else pl.concat([old, new])
         df = df.unique(subset="ts", keep="last").sort("ts")
-        with self.fs.open(self.path(symbol, interval), "wb") as f:
-            df.write_parquet(f, compression="zstd")
+        buf = io.BytesIO()
+        df.write_parquet(buf, compression="zstd")
+        path = self.path(symbol, interval)
+        if not self.remote:
+            self.fs.makedirs(path.rsplit("/", 1)[0], exist_ok=True)
+        self.fs.pipe_file(path, buf.getvalue())
         return df.height
 
     def available(self, interval: int = 5) -> list[str]:

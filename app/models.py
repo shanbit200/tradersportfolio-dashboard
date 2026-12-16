@@ -119,3 +119,36 @@ class BrokerToken(Base):
     source: Mapped[str] = mapped_column(String(20))  # "renewed"
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
                                                  onupdate=utcnow)
+
+
+class Instrument(Base):
+    """One NSE/BSE share. A company listed on both exchanges is stored once, as its NSE listing.
+
+    Filled by app.instruments.refresh (nightly). Days are IST dates as "YYYY-MM-DD"."""
+    __tablename__ = "instruments"
+
+    symbol: Mapped[str] = mapped_column(String(40), primary_key=True)  # BSE-only: "XYZ.BSE"
+    name: Mapped[str] = mapped_column(String(200))
+    exchange: Mapped[str] = mapped_column(String(3))
+    security_id: Mapped[str] = mapped_column(String(20))
+    isin: Mapped[str] = mapped_column(String(20), index=True)
+    series: Mapped[str] = mapped_column(String(5))
+    intraday: Mapped[bool] = mapped_column(Boolean, default=False)  # False: delivery only
+    active: Mapped[bool] = mapped_column(Boolean, default=True)  # still in Dhan's list
+
+    close: Mapped[float | None] = mapped_column(Float)
+    close_day: Mapped[str | None] = mapped_column(String(10))
+    prev_close: Mapped[float | None] = mapped_column(Float)
+    prev_day: Mapped[str | None] = mapped_column(String(10))
+    avg_volume: Mapped[float | None] = mapped_column(Float)  # ~20 sessions
+
+    tracked: Mapped[bool] = mapped_column(Boolean, default=False)  # in the top N by turnover
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False)  # added by a user
+
+    @property
+    def segment(self) -> str:
+        return f"{self.exchange}_EQ"
+
+    @property
+    def turnover(self) -> float:
+        return (self.avg_volume or 0) * (self.close or 0)

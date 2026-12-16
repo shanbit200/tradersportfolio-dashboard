@@ -1,5 +1,6 @@
-// Connects mockup screens to the real API: live prices (watchlist, scanner, ticker), Paper trading,
-// Trading journal, Alerts and Backtesting. Setups/signals on the other screens are still sample data.
+// Connects mockup screens to the real API: live prices (watchlist, ticker), the Market scanner over
+// every NSE/BSE share, Paper trading, Trading journal, Alerts and Backtesting.
+// Setups/signals on the other screens are still sample data.
 
 // ---------- Shared helpers ----------
 window.tf = (() => {
@@ -29,7 +30,42 @@ window.tf = (() => {
   // Find a mockup card on a screen by its heading text.
   const cardByTitle = (screen, title) => [...document.querySelectorAll(`#${screen} section.card`)]
     .find((c) => c.querySelector('.cardhead h2')?.textContent === title);
-  return { api, signed, esc, placedDay, placedDateTime, istDay, cardByTitle };
+  // Turn a mockup symbol <select> into a search box over every intraday-tradable share.
+  // `onPick(stock)` runs when a listed symbol is chosen.
+  function symbolPicker(id, initial, onPick) {
+    const old = document.getElementById(id);
+    if (!old || old.dataset.picker) return;
+    const input = document.createElement('input');
+    const list = document.createElement('datalist');
+    list.id = `${id}-list`;
+    Object.assign(input, { id, value: initial, autocomplete: 'off', placeholder: 'Search symbol or name' });
+    input.setAttribute('list', list.id);
+    input.dataset.picker = '1';
+    old.replaceWith(input, list);
+    let found = [];
+    let wait = null;
+    const pick = () => {
+      const s = found.find((r) => r.symbol === input.value.trim().toUpperCase());
+      if (s) { input.value = s.symbol; onPick?.(s); }
+      return Boolean(s);
+    };
+    const search = async () => {
+      const text = input.value.trim();
+      if (!text) return;
+      try {
+        const r = await api(`/api/market/stocks?intraday=true&size=10&search=${encodeURIComponent(text)}`);
+        if (input.value.trim() !== text) return; // typed on since
+        found = r.rows;
+        list.innerHTML = found.map((x) => `<option value="${esc(x.symbol)}">${esc(x.name)} · ${money(x.ltp)}</option>`).join('');
+      } catch { /* prices unavailable: the symbol can still be typed and is checked on save */ }
+    };
+    input.addEventListener('input', () => {
+      clearTimeout(wait);
+      if (!pick()) wait = setTimeout(search, 250);
+    });
+    input.addEventListener('change', async () => { if (!pick()) { await search(); pick(); } });
+  }
+  return { api, signed, esc, placedDay, placedDateTime, istDay, cardByTitle, symbolPicker };
 })();
 
 // ---------- Paper trading ----------
@@ -158,7 +194,7 @@ window.tf = (() => {
       box = document.querySelector('#oerrors');
     }
     box.style.display = errors.length ? 'block' : 'none';
-    box.innerHTML = errors.map((e) => `<div class="down">• ${e.replace(/</g, '&lt;')}</div>`).join('');
+    box.innerHTML = errors.map((e) => `<div class="down">• ${window.tf.esc(e)}</div>`).join('');
   }
 
   async function reload() {
@@ -187,7 +223,7 @@ window.tf = (() => {
   window.place = async function () {
     const v = (id) => document.querySelector(id).value;
     const body = {
-      symbol: v('#osymbol'),
+      symbol: v('#osymbol').trim().toUpperCase(),
       side: v('#oside'),
       qty: Number(v('#oqty')),
       entry: Number(v('#oentry')),
@@ -219,14 +255,33 @@ window.tf = (() => {
     }
   };
 
+  function fillTicket(s) {
+    const set = (id, v) => { document.querySelector(id).value = v.toFixed(2); };
+    const buy = document.querySelector('#oside').value === 'BUY';
+    set('#oentry', s.ltp);
+    set('#ostop', s.ltp * (buy ? 0.995 : 1.005));
+    set('#otarget', s.ltp * (buy ? 1.01 : 0.99));
+    orderRisk();
+  }
+  // Open the order ticket for a share (used by the scanner).
+  window.tf.orderFor = (s) => {
+    document.querySelector('#osymbol').value = s.symbol;
+    fillTicket(s);
+    showErrors([]);
+    go('paper');
+    document.querySelector('#osymbol').scrollIntoView({ block: 'center' });
+  };
+
   // render() rebuilds the screen (e.g. after "Inspect"); re-apply server data afterwards.
   const originalRender = window.render;
   window.render = function (...args) {
     const r = originalRender.apply(this, args);
+    window.tf.symbolPicker('osymbol', document.querySelector('#osymbol').value, fillTicket);
     refreshView();
     return r;
   };
 
+  window.tf.symbolPicker('osymbol', document.querySelector('#osymbol').value, fillTicket);
   updateFills(true);
 })();
 
@@ -552,7 +607,7 @@ window.tf = (() => {
     if (form && options) {
       form.querySelector('.cardhead p').textContent = 'Strategies with a working signal rule';
       fillSelect('astrategy', options.strategies, (s) => s.key, (s) => s.name);
-      fillSelect('asymbol', options.symbols, (s) => s, (s) => s);
+      window.tf.symbolPicker('asymbol', options.symbols[0] || '');
       fillSelect('atime', options.timeframes, (s) => s, (s) => s);
       const save = form.querySelector('button.primary');
       if (save) save.textContent = 'Save alert';
@@ -633,7 +688,7 @@ window.tf = (() => {
   window.createAlert = async function () {
     const body = {
       strategy: document.getElementById('astrategy').value,
-      symbol: document.getElementById('asymbol').value,
+      symbol: document.getElementById('asymbol').value.trim().toUpperCase(),
       timeframe: document.getElementById('atime').value,
     };
     try {
@@ -696,6 +751,35 @@ window.tf = (() => {
     'VWAP Pullback': 'vwap_pullback',
   };
   const fmtPct = (v) => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+  const UNIVERSES = [['', 'My watchlist'], [50, '50 most traded'], [100, '100 most traded'],
+    [250, '250 most traded'], [500, '500 most traded']];
+
+  // The mockup's sample figures must never be mistaken for a real result.
+  function clearResults(note) {
+    document.querySelectorAll('#backtest .grid.four .value').forEach((v) => { v.textContent = '—'; v.className = 'value'; });
+    document.querySelectorAll('#backtest .grid.four .sub').forEach((x) => { x.textContent = note; });
+  }
+
+  function setupForm() {
+    const sel = [...document.querySelectorAll('#backtest select')].find((x) => x.id !== 'btstrategy');
+    if (sel && !sel.dataset.real) {
+      sel.dataset.real = '1';
+      sel.id = 'btuniverse';
+      sel.innerHTML = UNIVERSES.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+    }
+    const sub = document.querySelector('#backtest .cardhead p');
+    if (sub) sub.textContent = 'Runs on stored 5-minute candles, with at most 3 positions open at once.';
+    const run = [...document.querySelectorAll('#backtest button')].find((b) => b.textContent.includes('Run demo'));
+    if (run) run.textContent = 'Run backtest';
+    clearResults('Run a backtest to see results');
+  }
+  const originalRender = window.render;
+  window.render = function (...args) {
+    const r = originalRender.apply(this, args);
+    setupForm();
+    return r;
+  };
+  setupForm();
 
   window.runBacktest = async function () {
     const info = document.querySelector('#btinfo');
@@ -708,21 +792,26 @@ window.tf = (() => {
     const inputs = document.querySelectorAll('#backtest input');
     const [from, to, capital, cost] = [...inputs].map((i) => i.value);
     info.textContent = `Running ${name}…`;
+    clearResults('Running…');
     try {
       const res = await fetch('/api/backtests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           strategy,
+          top: +document.querySelector('#btuniverse').value || null,
           params: { from_date: from, to_date: to, capital: +capital, cost_per_trade: +cost },
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
-      const { id } = await res.json();
+      const started = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(typeof started.detail === 'string' ? started.detail : `Request failed (${res.status})`);
+      const { id } = started;
       let job;
       do {
         await new Promise((r) => setTimeout(r, 1500)); // polling also keeps the Eco dyno awake
         job = await (await fetch(`/api/backtests/${id}`)).json();
+        info.textContent = job.status === 'queued' ? 'Waiting for another backtest to finish…'
+          : `Running ${name}: ${job.progress.done} of ${job.progress.total} stocks…`;
       } while (job.status === 'queued' || job.status === 'running');
       if (job.status !== 'done') throw new Error(job.error || 'Backtest failed');
 
@@ -732,13 +821,19 @@ window.tf = (() => {
       values[0].textContent = fmtPct(m.net_return_pct);
       values[0].className = 'value ' + (m.net_return_pct >= 0 ? 'up' : 'down');
       values[1].textContent = m.win_rate_pct.toFixed(1) + '%';
+      subs[0].textContent = 'After assumed costs';
       subs[1].textContent = `${m.trades} trades`;
+      subs[2].textContent = 'Gross wins / losses';
+      subs[3].textContent = 'Largest peak-to-trough fall';
+      values[3].className = 'value down';
       values[2].textContent = m.profit_factor ?? '—';
       values[3].textContent = fmtPct(m.max_drawdown_pct);
-      info.textContent = `Backtest #${id} · ${name} · ${m.trades} trades · net ₹${m.net_pnl.toLocaleString('en-IN')} · computed from stored candles.`;
+      info.textContent = `Backtest #${id} · ${name} · ${m.stocks_tested} stocks · ${m.trades} trades · net ₹${m.net_pnl.toLocaleString('en-IN')}`
+        + (m.skipped_signals ? ` · ${m.skipped_signals.toLocaleString('en-IN')} signals skipped because 3 positions were already open` : '');
       toast('Backtest complete');
     } catch (e) {
       info.textContent = 'Backtest error: ' + e.message;
+      clearResults('No result');
     }
   };
 })();
@@ -806,8 +901,11 @@ window.tf = (() => {
   // Re-render only screens that show prices, and never while the user is typing.
   function rerenderIfSafe() {
     const typing = document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
-    if (!typing && ['overview', 'scanner', 'signals'].includes(current)) render();
-    else relabel(lastData);
+    if (!typing && ['overview', 'signals'].includes(current)) {
+      const y = window.scrollY; // the mockup's render() jumps to the top
+      render();
+      window.scrollTo(0, y);
+    } else relabel(lastData);
   }
 
   async function fromStoredCandles() {
@@ -868,4 +966,163 @@ window.tf = (() => {
   };
 
   refresh();
+})();
+
+// ---------- Market scanner ----------
+// Every NSE and BSE share with live prices (GET /api/market/stocks). Companies listed on both
+// exchanges appear once, as their NSE listing.
+(() => {
+  const { api, esc, istDay } = window.tf;
+  const PAGE = 50;
+  const q = { search: '', exchange: '', show: '', min_turnover: 0, min_rvol: 0, sort: 'turnover_cr', desc: true, page: 1 };
+  let data = null;
+  let error = null;
+  let timer = null;
+  let latest = 0;
+
+  const n = (v, d = 0) => (v == null ? '—' : v.toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d }));
+  const COLS = [['symbol', 'Stock'], ['ltp', 'LTP'], ['change_pct', 'Change'], ['rvol', 'RVOL'],
+    ['volume', 'Volume'], ['turnover_cr', 'Traded (₹ cr)'], [null, '5-min candles'], [null, '']];
+  const opts = (list, value) => list.map(([v, t]) => `<option value="${v}" ${String(v) === String(value) ? 'selected' : ''}>${t}</option>`).join('');
+
+  function shell() {
+    const root = document.getElementById('scanner');
+    if (!root) return;
+    root.innerHTML = header('02', 'Market scanner', 'Every NSE and BSE share, with live prices from Dhan.',
+      '<button class="primary" data-scan-refresh>Refresh</button>')
+      + '<div class="grid four" id="scanstats"></div>'
+      + card('All stocks', '<span id="scansub">Loading prices…</span>', `<div class="filters">
+          <input id="scansearch" aria-label="Search stocks" placeholder="Search symbol or company" value="${esc(q.search)}" style="flex:1;min-width:180px">
+          <select data-q="exchange" aria-label="Exchange">${opts([['', 'NSE + BSE'], ['NSE', 'NSE'], ['BSE', 'BSE only']], q.exchange)}</select>
+          <select data-q="show" aria-label="Show">${opts([['', 'All stocks'], ['intraday', 'Intraday allowed'], ['candles', 'With 5-min candles']], q.show)}</select>
+          <select data-q="min_turnover" aria-label="Minimum traded value">${opts([[0, 'Any traded value'], [1, '₹1 cr+'], [10, '₹10 cr+'], [100, '₹100 cr+']], q.min_turnover)}</select>
+          <select data-q="min_rvol" aria-label="Minimum relative volume">${opts([[0, 'Any RVOL'], [1.5, 'RVOL 1.5×+'], [3, 'RVOL 3×+']], q.min_rvol)}</select>
+        </div><div id="scanrows"></div><div class="filters" id="scanpages" style="border:0;align-items:center"></div>`);
+    draw();
+  }
+
+  function draw() {
+    const rows = document.getElementById('scanrows');
+    if (!rows) return;
+    if (error) {
+      rows.innerHTML = `<div class="empty" role="alert">${esc(error)}</div>`;
+      document.getElementById('scansub').textContent = 'Prices unavailable';
+      return;
+    }
+    if (!data) {
+      rows.innerHTML = '<div class="empty">Loading every NSE and BSE stock. The first load takes about 10 seconds.</div>';
+      return;
+    }
+    const m = data.summary;
+    document.getElementById('scanstats').innerHTML = metric('Stocks', n(m.stocks), `${n(m.nse)} NSE · ${n(m.bse_only)} BSE only`)
+      + metric('Rising', n(m.up || m.down ? m.up : null), 'vs previous close', 'up')
+      + metric('Falling', n(m.up || m.down ? m.down : null), 'vs previous close', 'down')
+      + metric('With 5-min candles', n(m.with_candles), 'For backtests and alerts');
+    document.getElementById('scansub').textContent = data.market_open
+      ? `Live · updated ${data.as_of.slice(11, 16)} IST`
+      : `Market closed · last trade ${istDay(data.last_trade)} ${data.last_trade.slice(11, 16)} IST`;
+
+    const heads = COLS.map(([key, label]) => (key
+      ? `<button class="link" data-sort="${key}" style="font:inherit;color:inherit;text-transform:inherit;letter-spacing:inherit">${label}${q.sort === key ? (q.desc ? ' ↓' : ' ↑') : ''}</button>`
+      : label));
+    const today = data.last_trade.slice(0, 10);
+    rows.innerHTML = data.rows.length ? table(heads, data.rows.map((r) => {
+      const old = r.last_trade.slice(0, 10) < today ? `<br><span class="muted">${istDay(r.last_trade)}</span>` : '';
+      const c = r.change_pct;
+      const pin = r.pinned ? `<button class="link" data-pin="${esc(r.symbol)}" data-on="1">Remove</button>`
+        : r.candles ? '<span class="muted">Yes</span>'
+          : `<button class="link" data-pin="${esc(r.symbol)}">Add</button>`;
+      return [
+        `<b>${esc(r.symbol)}</b><br><span class="muted" style="display:inline-block;max-width:230px;overflow:hidden;text-overflow:ellipsis">${esc(r.name)}</span>`,
+        `₹${n(r.ltp, 2)}${old}`,
+        c == null ? '—' : `<span class="${c > 0 ? 'up' : c < 0 ? 'down' : ''}">${c > 0 ? '+' : c < 0 ? '−' : ''}${Math.abs(c).toFixed(2)}%</span>`,
+        r.rvol == null ? '—' : `${n(r.rvol, 1)}×`,
+        n(r.volume),
+        n(r.turnover_cr, 2),
+        pin,
+        r.intraday ? `<button class="link" data-order="${esc(r.symbol)}">Paper order →</button>`
+          : `<span class="muted" title="Series ${esc(r.series)} can't be bought and sold the same day">Delivery only</span>`,
+      ];
+    })) : '<div class="empty">No stocks match these filters.</div>';
+
+    const pages = Math.max(1, Math.ceil(data.total / PAGE));
+    document.getElementById('scanpages').innerHTML = `<span class="muted">${n(data.total)} stocks · page ${n(q.page)} of ${n(pages)}</span>
+      <button class="mini" data-page-step="-1" style="margin-left:auto" ${q.page <= 1 ? 'disabled' : ''}>Previous</button>
+      <button class="mini" data-page-step="1" ${q.page >= pages ? 'disabled' : ''}>Next</button>`;
+  }
+
+  async function load() {
+    clearTimeout(timer);
+    const mine = ++latest;
+    const p = new URLSearchParams({ search: q.search, exchange: q.exchange, min_turnover: q.min_turnover,
+      min_rvol: q.min_rvol, sort: q.sort, desc: q.desc, page: q.page, size: PAGE });
+    if (q.show) p.set(q.show, 'true');
+    try {
+      const fresh = await api(`/api/market/stocks?${p}`);
+      if (mine !== latest) return; // a newer search is on its way
+      [data, error] = [fresh, null];
+    } catch (e) {
+      if (mine !== latest) return;
+      if (!data) error = e.message; // keep showing the last prices if we have them
+    }
+    draw();
+    if (current === 'scanner' && document.visibilityState === 'visible') {
+      timer = setTimeout(load, data?.market_open ? 30000 : 300000);
+    }
+  }
+  const change = () => { q.page = 1; load(); };
+
+  let typing = null;
+  document.addEventListener('input', (e) => {
+    if (e.target.id !== 'scansearch') return;
+    q.search = e.target.value;
+    clearTimeout(typing);
+    typing = setTimeout(change, 250);
+  });
+  document.addEventListener('change', (e) => {
+    if (!e.target.dataset?.q) return;
+    q[e.target.dataset.q] = e.target.value;
+    change();
+  });
+  document.addEventListener('click', async (e) => {
+    const b = e.target.closest?.('#scanner button');
+    if (!b) return;
+    const d = b.dataset;
+    if ('scanRefresh' in d) load();
+    if (d.sort) {
+      q.desc = q.sort === d.sort ? !q.desc : d.sort !== 'symbol';
+      q.sort = d.sort;
+      change();
+    }
+    if (d.pageStep) { q.page += +d.pageStep; load(); }
+    if (d.order) window.tf.orderFor(data.rows.find((r) => r.symbol === d.order));
+    if (d.pin) {
+      b.disabled = true;
+      try {
+        await api(`/api/market/stocks/${encodeURIComponent(d.pin)}/pin`, { method: d.on ? 'DELETE' : 'PUT' });
+        toast(d.on ? `${d.pin} removed from the nightly candle download`
+          : `${d.pin} added. Its candles arrive with the next nightly sync.`);
+        load();
+      } catch (err) {
+        b.disabled = false;
+        toast(err.message);
+      }
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && current === 'scanner') load();
+  });
+
+  const originalRender = window.render;
+  window.render = function (...args) {
+    const r = originalRender.apply(this, args);
+    shell();
+    return r;
+  };
+  const originalGo = window.go;
+  window.go = function (id) {
+    originalGo(id);
+    if (id === 'scanner') load(); else clearTimeout(timer);
+  };
+  shell();
 })();

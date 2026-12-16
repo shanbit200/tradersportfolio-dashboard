@@ -34,7 +34,10 @@ Browser ──► Heroku Eco dyno (FastAPI)
 | `app/alerts.py` | Alert checker: runs enabled rules on stored candles, records signals, sends Telegram |
 | `app/journal.py` | Trading journal: review tags for closed trades, win rate, P&L, rule adherence, mistakes |
 | `app/risk.py` | Order checks and position sizing (₹500 per trade, 3 open orders, no leverage) |
-| `scripts/sync_candles.py` | Incremental Dhan to Parquet sync (Heroku Scheduler job) |
+| `app/instruments.py` | The NSE/BSE stock list, closing prices and the most-traded ranking |
+| `app/quotes.py` | Live prices: watchlist, index ticker and the full-market scanner |
+| `scripts/refresh_universe.py` | Loads the stock list by hand (the nightly sync also does it) |
+| `scripts/sync_candles.py` | Nightly job: stock list, closing prices, 5-minute candles, paper fills, alerts |
 | `scripts/refresh_dhan_token.py` | Renews the 24-hour Dhan access token before it expires (hourly Scheduler job) |
 | `app/dhan_token.py` | Picks the current Dhan token (config var or renewed one in the database) and renews it |
 | `scripts/check_storage.py` | Verifies candle storage (R2): write, read, delete, list |
@@ -62,6 +65,21 @@ uv run python -m scripts.sync_candles --interval 5 --lookback-days 365
 ```
 
 Tests: `uv run pytest`. Lint: `uv run ruff check .`
+
+## Stocks covered
+- **Live prices: every NSE and BSE share** (about 5,600). The Market scanner searches, filters and sorts all of them. A company listed on both exchanges appears once, as its NSE listing (matched by ISIN); BSE-only shares have a `.BSE` suffix. Shares with no trade in the last 10 days are hidden.
+- **5-minute candles: the `CANDLE_TOP_N` most-traded intraday shares** (default 500, by average daily traded value), plus the `UNIVERSE` watchlist, up to 100 shares added in the scanner, and any share with an open paper order or an enabled alert. Backtests, alerts and paper fills need these.
+- **Delivery-only series** (NSE BE, BSE T and similar) show prices but can't be paper traded or used in alerts.
+
+For a new database, load the list once. The first run fetches daily history for every share and takes about 20 minutes, because Dhan allows 5 requests a second:
+
+```bash
+uv run python -m scripts.refresh_universe
+```
+
+After that the nightly `scripts.sync_candles` keeps everything current. If a night is missed, the scanner hides change % until the next run reloads the history.
+
+Dhan allows one quote request a second and warns that exceeding it can get a user blocked. All requests go through a limiter, but it works per process, so avoid running the app in several places at once during market hours.
 
 ## Paper trading fills
 
@@ -92,7 +110,7 @@ Endpoints: `GET /api/journal/summary`, `GET /api/journal/trades`, `PUT /api/jour
 
 Alert rules (strategy · symbol · time frame) are saved on the server and can be enabled, disabled or deleted.
 - **Strategies:** only those with a working signal rule (`orb`, `ema_crossover`, `vwap_pullback`).
-- **Symbols:** only those in `UNIVERSE`.
+- **Symbols:** any NSE or BSE share that can be traded intraday. One outside the candle list gets its candles from the next nightly sync.
 - **Duplicates:** a rule with the same strategy, symbol and time frame is rejected.
 
 **Checking** ([app/alerts.py](app/alerts.py)) runs the rule's strategy on **stored candles**:

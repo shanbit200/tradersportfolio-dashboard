@@ -1,5 +1,6 @@
 """REST API used by the Tradefolio frontend."""
 
+import asyncio
 from typing import Annotated, Literal
 
 import polars as pl
@@ -8,13 +9,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import alerts, jobs, journal, paper, quotes
+from app import alerts, instruments, jobs, journal, paper, quotes
 from app.backtest.strategies import STRATEGIES
 from app.config import get_settings
 from app.db import get_session
 from app.dhan import DhanAuthError, DhanError
 from app.dhan_token import token_status as dhan_token_status
-from app.models import AlertEvent, AlertRule, Backtest, JournalNote, PaperOrder
+from app.models import AlertEvent, AlertRule, Backtest, Instrument, JournalNote, PaperOrder
 from app.risk import OpenPosition, position_size, validate_order
 from app.storage import CandleStore
 
@@ -36,26 +37,88 @@ async def dhan_token(session: Session):
 
 # ---------- Market data ----------
 
+def _quotes_unavailable(e: DhanError) -> HTTPException:
+    status = 503 if isinstance(e, DhanAuthError) else 502
+    return HTTPException(status, f"Live quotes unavailable: {e}")
+
+
 @router.get("/market/quotes")
 async def market_quotes(session: Session):
-    """Live LTP, change % and RVOL for the universe plus index ticker, from Dhan."""
+    """Live LTP, change % and RVOL for the watchlist plus index ticker, from Dhan."""
     try:
         return await quotes.live_quotes(session)
-    except DhanAuthError as e:
-        raise HTTPException(503, f"Live quotes unavailable: {e}") from e
     except DhanError as e:
-        raise HTTPException(502, f"Live quotes unavailable: {e}") from e
+        raise _quotes_unavailable(e) from e
+
+
+@router.get("/market/stocks")
+async def market_stocks(
+    search: str = Query("", max_length=60),
+    exchange: Literal["", "NSE", "BSE"] = "",
+    intraday: bool = False,
+    candles: bool = False,
+    min_turnover: float = Query(0, ge=0, description="Today's traded value, in crore rupees"),
+    min_rvol: float = Query(0, ge=0),
+    sort: Literal["turnover_cr", "change_pct", "volume", "rvol", "ltp", "symbol"] = "turnover_cr",
+    desc: bool = True,
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=200),
+):
+    """Scanner over every NSE and BSE share, with live prices."""
+    try:
+        m = await quotes.market_snapshot()
+    except DhanError as e:
+        raise _quotes_unavailable(e) from e
+    found = quotes.scan(m["rows"], search=search, exchange=exchange, intraday=intraday,
+                        candles=candles, min_turnover=min_turnover, min_rvol=min_rvol,
+                        sort=sort, desc=desc)
+    return {"total": len(found), "page": page, "size": size,
+            "rows": found[(page - 1) * size: page * size],
+            **{k: m[k] for k in ("summary", "market_open", "as_of", "last_trade")}}
+
+
+@router.put("/market/stocks/{symbol}/pin")
+async def pin_stock(symbol: str, session: Session):
+    """Add a share to the nightly candle sync."""
+    symbol = symbol.upper()
+    if error := await instruments.symbol_error(session, symbol, intraday=False):
+        raise HTTPException(404, error)
+    stock = await session.get(Instrument, symbol)
+    if stock is None:
+        raise HTTPException(404, f"{symbol} isn't in the stock list yet.")
+    if not stock.pinned:
+        limit = get_settings().max_pinned
+        pinned = await session.scalar(
+            select(func.count()).select_from(Instrument).where(Instrument.pinned.is_(True)))
+        if pinned >= limit:
+            raise HTTPException(409, f"You can add up to {limit} shares. Remove one first.")
+        stock.pinned = True
+        await session.commit()
+    quotes.mark_pinned(symbol, True)
+    return {"symbol": symbol, "pinned": True}
+
+
+@router.delete("/market/stocks/{symbol}/pin")
+async def unpin_stock(symbol: str, session: Session):
+    stock = await session.get(Instrument, symbol.upper())
+    if stock is None:
+        raise HTTPException(404, "Share not found")
+    stock.pinned = False
+    await session.commit()
+    quotes.mark_pinned(stock.symbol, False)
+    return {"symbol": stock.symbol, "pinned": False}
 
 
 @router.get("/market/universe")
 async def universe(interval: int = 5):
     s = get_settings()
-    return {"configured": s.symbols, "with_data": CandleStore().available(interval)}
+    return {"configured": s.symbols,
+            "with_data": await asyncio.to_thread(CandleStore().available, interval)}
 
 
 @router.get("/market/candles")
 async def candles(symbol: str, interval: int = 5, limit: int = Query(375, le=5000)):
-    df = CandleStore().read(symbol, interval)
+    df = await asyncio.to_thread(CandleStore().read, symbol, interval)
     if df is None:
         raise HTTPException(404, f"No {interval}m candles stored for {symbol}")
     df = df.tail(limit).with_columns(pl.col("ts").dt.strftime("%Y-%m-%dT%H:%M:%S"))
@@ -67,7 +130,8 @@ async def candles(symbol: str, interval: int = 5, limit: int = Query(375, le=500
 class BacktestIn(BaseModel):
     strategy: str = "orb"
     interval: int = 5
-    symbols: list[str] | None = None
+    symbols: list[str] | None = Field(None, max_length=500)  # default: the watchlist
+    top: int | None = Field(None, ge=1, le=500)  # or the N most-traded shares
     params: dict = Field(default_factory=dict)
 
 
@@ -80,8 +144,13 @@ async def strategies():
 async def create_backtest(body: BacktestIn, session: Session):
     if body.strategy not in STRATEGIES:
         raise HTTPException(422, f"Unknown strategy. Options: {', '.join(STRATEGIES)}")
-    job = Backtest(strategy=body.strategy, interval=body.interval,
-                   symbols=[x.upper() for x in (body.symbols or get_settings().symbols)],
+    symbols = [x.upper() for x in (body.symbols or get_settings().symbols)]
+    if body.top:
+        symbols = await instruments.top_symbols(session, body.top)
+        if not symbols:
+            raise HTTPException(409, "The most-traded list isn't ready yet. It is built by the "
+                                     "nightly sync, or run scripts.refresh_universe.")
+    job = Backtest(strategy=body.strategy, interval=body.interval, symbols=symbols,
                    params=body.params, status="queued")
     session.add(job)
     await session.commit()
@@ -104,6 +173,7 @@ async def get_backtest(job_id: int, session: Session):
         raise HTTPException(404, "Backtest not found")
     return {"id": b.id, "strategy": b.strategy, "interval": b.interval, "symbols": b.symbols,
             "params": b.params, "status": b.status, "error": b.error, "metrics": b.metrics,
+            "progress": {"done": jobs.progress.get(b.id, 0), "total": len(b.symbols)},
             "equity": b.equity, "trades": b.trades, "created_at": b.created_at,
             "finished_at": b.finished_at}
 
@@ -157,9 +227,12 @@ async def place_order(body: OrderIn, session: Session):
         capital=s.starting_capital, max_trade_risk=s.max_trade_risk,
         max_open_orders=s.max_open_orders,
     )
+    symbol = body.symbol.strip().upper()
+    if error := await instruments.symbol_error(session, symbol):
+        errors.append(error)
     if errors:
         raise HTTPException(422, {"errors": errors})
-    order = PaperOrder(**body.model_dump() | {"symbol": body.symbol.upper()})
+    order = PaperOrder(**body.model_dump() | {"symbol": symbol})
     session.add(order)
     await session.commit()
     return order.as_dict()
@@ -327,8 +400,8 @@ async def add_alert(body: AlertIn, session: Session):
     errors = []
     if body.strategy not in STRATEGIES:
         errors.append(f"Unknown strategy. Options: {', '.join(STRATEGIES)}")
-    if symbol not in get_settings().symbols:
-        errors.append(f"{symbol or 'Symbol'} is not in the configured universe.")
+    if error := await instruments.symbol_error(session, symbol):
+        errors.append(error)
     if body.timeframe not in ALERT_TIMEFRAMES:
         errors.append(f"Time frame must be one of: {', '.join(ALERT_TIMEFRAMES)}")
     if errors:
